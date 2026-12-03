@@ -3,6 +3,7 @@
 import numpy as np
 import pandas as pd
 import pytest
+import warnings
 import patsy
 import statsmodels.api as sm
 
@@ -756,6 +757,21 @@ class TestAbsorbConvergence:
         df["big"] = 1e8 * df["x"]
         out = absorb(df, ["g", "h"], "big", restore_mean=False)
         assert np.allclose(out / 1e8, absorb(df, ["g", "h"], "x", restore_mean=False))
+
+    def test_tiny_weights_match_unit_scale_without_mutating_input(self):
+        df = make_panel_df()
+        original = df.copy(deep=True)
+        expected = absorb(df, ["g", "h"], "x", weight_var="w", max_iter=100)
+
+        df["w"] *= 1e-20
+        tiny_weights = df.copy(deep=True)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", RuntimeWarning)
+            actual = absorb(df, ["g", "h"], "x", weight_var="w", max_iter=100)
+
+        np.testing.assert_allclose(actual, expected, atol=1e-10)
+        pd.testing.assert_frame_equal(df, tiny_weights)
+        np.testing.assert_allclose(df["w"], original["w"] * 1e-20)
 
     def test_max_iter_warns(self):
         df = make_panel_df()
