@@ -2,8 +2,11 @@
 
 import io
 import os
-import pytest
+import shutil
+import subprocess
 from types import SimpleNamespace
+
+import pytest
 
 from py_tools.text.core import (
     Table,
@@ -674,6 +677,187 @@ class TestWriteValuesTex:
         )
         content = open(out).read()
         assert "\\val " in content or "\\val\n" in content or "\\val #" in content
+
+    def test_default_header(self, tmp_path):
+        out = tmp_path / "values.tex"
+        write_values_tex({"alpha": 0.05}, path=out)
+        assert out.read_text().splitlines() == [
+            r"\ExplSyntaxOn",
+            r"\prop_new:N \g_myvals_prop",
+            r"\prop_gput:Nnn \g_myvals_prop {alpha} {0.05}",
+            r"\cs_new:Npn \val #1 { \prop_item:Nn \g_myvals_prop {#1} }",
+            r"\ExplSyntaxOff",
+        ]
+
+    def test_shared_and_checked_header(self, tmp_path):
+        out = tmp_path / "values.tex"
+        write_values_tex({"alpha": 0.05}, path=out, shared=True, check_missing=True)
+        content = out.read_text()
+        assert r"\prop_if_exist:NF \g_myvals_prop" in content
+        assert r"\cs_if_exist:NF \val" in content
+        assert r"\prop_if_in:NnTF \g_myvals_prop" in content
+        assert r"\msg_expandable_error:nnn {myvals} {missing} {#1}" in content
+
+    def test_raw_markup(self, tmp_path):
+        out = tmp_path / "values.tex"
+        write_values_tex({"rate": r"\textbf{5\%}"}, path=out, raw=True)
+        assert r"{rate} {\textbf{5\%}}" in out.read_text()
+
+    @pytest.mark.parametrize(
+        ("key", "prefix"), [("a b", None), ("b", "a a"), ("", None)]
+    )
+    def test_invalid_key(self, tmp_path, key, prefix):
+        out = tmp_path / "values.tex"
+        with pytest.raises(ValueError, match="Invalid LaTeX value key"):
+            write_values_tex({"valid": 1, key: 2}, path=out, prefix=prefix)
+        assert not out.exists()
+
+    @pytest.mark.parametrize("existing", [False, True])
+    def test_failed_replace_leaves_destination_intact(
+        self, tmp_path, monkeypatch, existing
+    ):
+        out = tmp_path / "values.tex"
+        if existing:
+            out.write_text("original\n")
+
+        def fail_replace(source, destination):
+            assert source.parent == destination.parent
+            assert source.read_text().endswith("\\ExplSyntaxOff\n")
+            raise PermissionError("cannot replace destination")
+
+        monkeypatch.setattr(os, "replace", fail_replace)
+        with pytest.raises(PermissionError, match="cannot replace destination"):
+            write_values_tex({"x": 1}, path=out)
+        if existing:
+            assert out.read_text() == "original\n"
+            assert list(tmp_path.iterdir()) == [out]
+        else:
+            assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.skipif(shutil.which("pdflatex") is None, reason="pdflatex is unavailable")
+class TestWriteValuesTexCompile:
+    @staticmethod
+    def compile_document(tmp_path, body, *, halt_on_error=True):
+        (tmp_path / "main.tex").write_text(
+            "\\documentclass{article}\n"
+            "\\usepackage[T1]{fontenc}\n"
+            "\\pagestyle{empty}\n"
+            "\\begin{document}\n" + body + "\n\\end{document}\n",
+            encoding="utf-8",
+        )
+        command = ["pdflatex", "-interaction=nonstopmode"]
+        if halt_on_error:
+            command.append("-halt-on-error")
+        return subprocess.run(
+            [*command, "main.tex"],
+            cwd=tmp_path,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=60,
+        )
+
+    @staticmethod
+    def pdf_text(tmp_path):
+        if shutil.which("pdftotext") is None:
+            pytest.skip("pdftotext is unavailable")
+        return subprocess.check_output(
+            ["pdftotext", "main.pdf", "-"],
+            cwd=tmp_path,
+            text=True,
+            encoding="utf-8",
+            timeout=30,
+        )
+
+    @pytest.mark.parametrize(
+        "inputs",
+        [
+            r"{\input{a.tex}}\input{b.tex}",
+            r"\input{b.tex}{\input{a.tex}}",
+        ],
+    )
+    def test_shared_files_in_either_order(self, tmp_path, inputs):
+        options = dict(
+            prop_name="g_wealth_values_prop",
+            command_str="val",
+            shared=True,
+            check_missing=True,
+        )
+        write_values_tex({"group/a": "0.027"}, path=tmp_path / "a.tex", **options)
+        write_values_tex({"group/b": "+0.5"}, path=tmp_path / "b.tex", **options)
+        result = self.compile_document(
+            tmp_path, inputs + r"[\val{group/a}] [\val{group/b}]"
+        )
+        assert result.returncode == 0, result.stdout
+        assert "[0.027] [+0.5]" in self.pdf_text(tmp_path)
+
+    def test_repeated_input_and_overwrites_with_prefixed_commands(self, tmp_path):
+        options = dict(shared=True, check_missing=True)
+        write_values_tex({"k": "old"}, path=tmp_path / "a.tex", prefix="a", **options)
+        write_values_tex(
+            {"k": "second"}, path=tmp_path / "b.tex", prefix="b", **options
+        )
+        write_values_tex(
+            {"k": "new"}, path=tmp_path / "update.tex", prefix="a", **options
+        )
+        result = self.compile_document(
+            tmp_path,
+            r"\input{a.tex}\input{b.tex}\input{a.tex}\input{update.tex}"
+            r"[\valA{a_k}] [\valB{b_k}]",
+        )
+        assert result.returncode == 0, result.stdout
+        assert "[new] [second]" in self.pdf_text(tmp_path)
+
+    @pytest.mark.parametrize(
+        ("module", "halt_on_error"), [(None, True), ("wealthvalues", False)]
+    )
+    def test_missing_key(self, tmp_path, module, halt_on_error):
+        write_values_tex(
+            {"x": 1},
+            path=tmp_path / "values.tex",
+            prop_name="g_wealth_values_prop",
+            check_missing=True,
+            msg_module=module,
+        )
+        result = self.compile_document(
+            tmp_path,
+            r"\input{values.tex}[\val{nope}]",
+            halt_on_error=halt_on_error,
+        )
+        assert result.returncode != 0
+        log = (tmp_path / "main.log").read_text(encoding="utf-8", errors="replace")
+        assert (
+            f"Package {module or 'wealth_values'} Error: Value 'nope' is not defined."
+            in log
+        )
+        if not halt_on_error:
+            assert "[??]" in self.pdf_text(tmp_path)
+
+    def test_literal_values(self, tmp_path):
+        value = r"1 234 [%][#][&][$][_][~][^][\][{][}]"
+        write_values_tex({"value": value}, path=tmp_path / "values.tex")
+        result = self.compile_document(tmp_path, r"\input{values.tex}\val{value}")
+        assert result.returncode == 0, result.stdout
+        assert value in self.pdf_text(tmp_path)
+
+    def test_checked_accessor_in_tabular_and_edef(self, tmp_path):
+        write_values_tex(
+            {"x_comp.gini_diff": 0, "empty": ""},
+            path=tmp_path / "values.tex",
+            check_missing=True,
+        )
+        result = self.compile_document(
+            tmp_path,
+            r"\input{values.tex}\edef\expanded{\val{x_comp.gini_diff}\val{empty}}"
+            r"\begin{tabular}{c}Direct: [\val{x_comp.gini_diff}]\\"
+            r"Expanded: [\expanded]\end{tabular}",
+        )
+        assert result.returncode == 0, result.stdout
+        pdf = self.pdf_text(tmp_path)
+        assert "Direct: [0]" in pdf
+        assert "Expanded: [0]" in pdf
 
 
 # --- multi_regression_table ---

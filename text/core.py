@@ -1,3 +1,8 @@
+import os as _os
+import re as _re
+import tempfile as _tempfile
+from pathlib import Path as _Path
+
 import py_tools.utilities as ut
 
 TSTRUT = "\\rule{0pt}{2.6ex}"
@@ -1174,6 +1179,11 @@ def write_values_tex(
     prefix=None,
     command_str=None,
     add_prefix_to_command=True,
+    *,
+    shared=False,
+    check_missing=False,
+    msg_module=None,
+    raw=False,
 ):
     """Write a LaTeX file defining key-value pairs accessible as ``\\val{key}``.
 
@@ -1185,9 +1195,10 @@ def write_values_tex(
     ----------
     data : dict
         Mapping of string keys to values.  Values are converted to strings
-        with ``str()``; brace characters are escaped.
-    path : str, optional
-        Output file path.  Defaults to ``'values.tex'``.
+        with ``str()``.  The final keys may contain only ASCII letters, digits,
+        and ``._:/+-``.
+    path : str or os.PathLike, optional
+        Output file path, replaced atomically.  Defaults to ``'values.tex'``.
     prop_name : str, optional
         Name of the LaTeX3 property-list variable (without the leading
         backslash).  Defaults to ``'g_myvals_prop'``.
@@ -1203,6 +1214,20 @@ def write_values_tex(
     add_prefix_to_command : bool, optional
         If ``True`` (default) and ``prefix`` is set, the accessor command
         name includes the prefix converted to camelCase.
+    shared : bool, optional
+        Reuse existing property lists and accessor definitions.  Files using
+        the same accessor should agree on its property list and checking
+        settings, since the first definition is kept.  A later file
+        overwrites values for keys it defines again.
+    check_missing : bool, optional
+        Report undefined keys as LaTeX errors.  If compilation continues,
+        the accessor expands to ``??`` for those keys.
+    msg_module : str, optional
+        LaTeX3 message module for undefined keys.  Defaults to ``prop_name``
+        with its ``g_`` prefix and ``_prop`` suffix removed.
+    raw : bool, optional
+        Write values verbatim as LaTeX markup under ``\\ExplSyntaxOn``.
+        By default, spaces and LaTeX special characters are escaped.
 
     Returns
     -------
@@ -1231,22 +1256,71 @@ def write_values_tex(
         else:
             command_str = "val"
 
-    with open(path, "w", encoding="utf-8") as f:
-        f.write("\\ExplSyntaxOn\n")
-        f.write(f"\\prop_new:N \\{prop_name}\n")
+    prop = "\\" + prop_name
+    command = "\\" + command_str
+    prop_definition = rf"\prop_new:N {prop}"
+    if shared:
+        prop_definition = rf"\prop_if_exist:NF {prop} {{ {prop_definition} }}"
+    lines = [r"\ExplSyntaxOn", prop_definition]
 
-        for key, value in data.items():
-            if prefix is None:
-                key_new = key
-            else:
-                key_new = f"{prefix}_{key}"
-            # Convert Python values to TeX-safe strings
-            val_str = str(value)
-            # Escape braces if they appear in value strings
-            val_str = val_str.replace("{", "\\{").replace("}", "\\}")
-            f.write(f"\\prop_gput:Nnn \\{prop_name} {{{key_new}}} {{{val_str}}}\n")
+    for key, value in data.items():
+        key = str(key) if prefix is None else f"{prefix}_{key}"
+        if not _re.fullmatch(r"[A-Za-z0-9._:/+-]+", key):
+            raise ValueError(f"Invalid LaTeX value key: {key!r}")
+        value = str(value)
+        if not raw:
+            value = value.translate(_VALUES_TEX_ESCAPES)
+        lines.append(rf"\prop_gput:Nnn {prop} {{{key}}} {{{value}}}")
 
-        f.write(
-            f"\\cs_new:Npn \\{command_str} #1 {{ \\prop_item:Nn \\{prop_name} {{#1}} }}\n"
+    lookup = rf"\prop_item:Nn {prop} {{#1}}"
+    if check_missing:
+        if msg_module is None:
+            msg_module = prop_name.removeprefix("g_").removesuffix("_prop")
+        message = f"{{{msg_module}}} {{missing}}"
+        lines.append(
+            rf"\msg_if_exist:nnF {message}"
+            rf" {{ \msg_new:nnn {message} {{ Value~'#1'~is~not~defined. }} }}"
         )
-        f.write("\\ExplSyntaxOff\n")
+        lookup = (
+            rf"\prop_if_in:NnTF {prop} {{#1}}"
+            rf" {{ {lookup} }}"
+            rf" {{ \msg_expandable_error:nnn {message} {{#1}} ?? }}"
+        )
+    accessor = rf"\cs_new:Npn {command} #1 {{ {lookup} }}"
+    if shared:
+        accessor = rf"\cs_if_exist:NF {command} {{ {accessor} }}"
+    lines.extend((accessor, r"\ExplSyntaxOff"))
+
+    destination = _Path(path)
+    temporary = None
+    try:
+        with _tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            suffix=".tmp",
+            dir=destination.parent,
+            delete=False,
+        ) as output:
+            temporary = _Path(output.name)
+            output.write("\n".join(lines) + "\n")
+        _os.replace(temporary, destination)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
+_VALUES_TEX_ESCAPES = str.maketrans(
+    {
+        " ": "~",
+        "{": r"\{",
+        "}": r"\}",
+        "%": r"\%",
+        "#": r"\#",
+        "&": r"\&",
+        "$": r"\$",
+        "_": r"\_",
+        "~": r"\textasciitilde{}",
+        "^": r"\textasciicircum{}",
+        "\\": r"\textbackslash{}",
+    }
+)
