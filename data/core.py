@@ -81,6 +81,7 @@ def absorb(
         Name of the variable to be demeaned.
     weight_var : str or None, optional
         Name of the weight variable. If ``None``, equal weights are used.
+        Valid weights are normalized to have mean one internally.
     restore_mean : bool, optional
         If ``True`` (default), add back the (weighted) grand mean so that
         the output has the same mean as the input.
@@ -127,6 +128,12 @@ def absorb(
         _df["_weight"] == 0.0
     )
     _df.loc[ix, ["_weight", "_x"]] = np.nan
+
+    # Keep the convergence scale independent of the units of the weights.
+    # _weight is a copy, so the caller's weight column is left unchanged.
+    mean_weight = _df["_weight"].mean()
+    if np.isfinite(mean_weight) and mean_weight != 0.0:
+        _df["_weight"] /= mean_weight
 
     # Weighted variable
     _df["_x_weight"] = _df["_x"] * _df["_weight"]
