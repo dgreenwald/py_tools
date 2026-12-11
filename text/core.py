@@ -1182,6 +1182,7 @@ def write_values_tex(
     *,
     shared=False,
     check_missing=False,
+    check_duplicates=False,
     msg_module=None,
     raw=False,
 ):
@@ -1196,7 +1197,7 @@ def write_values_tex(
     data : dict
         Mapping of string keys to values.  Values are converted to strings
         with ``str()``.  The final keys may contain only ASCII letters, digits,
-        and ``._:/+-``.
+        underscores, and ``.:/+-``.
     path : str or os.PathLike, optional
         Output file path, replaced atomically.  Defaults to ``'values.tex'``.
     prop_name : str, optional
@@ -1216,15 +1217,21 @@ def write_values_tex(
         name includes the prefix converted to camelCase.
     shared : bool, optional
         Reuse existing property lists and accessor definitions.  Files using
-        the same accessor should agree on its property list and checking
-        settings, since the first definition is kept.  A later file
-        overwrites values for keys it defines again.
+        the same accessor should agree on its property list and missing-key
+        checking, since the first definition is kept.  By default, a later
+        file overwrites values for keys it defines again.
     check_missing : bool, optional
         Report undefined keys as LaTeX errors.  If compilation continues,
         the accessor expands to ``??`` for those keys.
+    check_duplicates : bool, optional
+        When loading this file, report a LaTeX error if a key already holds
+        a different value.  The original value is kept if compilation
+        continues.  Identical values are accepted.  Values are compared as
+        LaTeX token lists after escaping.
     msg_module : str, optional
-        LaTeX3 message module for undefined keys.  Defaults to ``prop_name``
-        with its ``g_`` prefix and ``_prop`` suffix removed.
+        LaTeX3 message module for missing keys and conflicting values.
+        Defaults to ``prop_name`` with its ``g_`` prefix and ``_prop`` suffix
+        removed.
     raw : bool, optional
         Write values verbatim as LaTeX markup under ``\\ExplSyntaxOn``.
         By default, spaces and LaTeX special characters are escaped.
@@ -1263,19 +1270,45 @@ def write_values_tex(
         prop_definition = rf"\prop_if_exist:NF {prop} {{ {prop_definition} }}"
     lines = [r"\ExplSyntaxOn", prop_definition]
 
+    if msg_module is None:
+        msg_module = prop_name.removeprefix("g_").removesuffix("_prop")
+
+    set_value = rf"\prop_gput:Nnn {prop}"
+    if check_duplicates:
+        set_value = rf"\__{prop_name}_set:nn"
+        message = f"{{{msg_module}}} {{duplicate}}"
+        lines.extend(
+            (
+                rf"\msg_if_exist:nnF {message}",
+                rf"  {{ \msg_new:nnn {message}",
+                r"    { Value~'#1'~already~set~to~'#2';~new~value~'#3'. } }",
+                rf"\cs_if_exist:NF {set_value}",
+                r"  {",
+                rf"    \cs_new_protected:Npn {set_value} #1#2",
+                r"      {",
+                rf"        \prop_get:NnNTF {prop} {{#1}} \l_tmpa_tl",
+                r"          {",
+                r"            \tl_if_eq:NnF \l_tmpa_tl {#2}",
+                rf"              {{ \msg_error:nneee {message}",
+                r"                {#1} { \tl_to_str:N \l_tmpa_tl } { \tl_to_str:n {#2} } }",
+                r"          }",
+                rf"          {{ \prop_gput:Nnn {prop} {{#1}} {{#2}} }}",
+                r"      }",
+                r"  }",
+            )
+        )
+
     for key, value in data.items():
         key = str(key) if prefix is None else f"{prefix}_{key}"
-        if not _re.fullmatch(r"[A-Za-z0-9._:/+-]+", key):
+        if not _re.fullmatch(r"[A-Za-z0-9_.:/+-]+", key):
             raise ValueError(f"Invalid LaTeX value key: {key!r}")
         value = str(value)
         if not raw:
             value = value.translate(_VALUES_TEX_ESCAPES)
-        lines.append(rf"\prop_gput:Nnn {prop} {{{key}}} {{{value}}}")
+        lines.append(rf"{set_value} {{{key}}} {{{value}}}")
 
     lookup = rf"\prop_item:Nn {prop} {{#1}}"
     if check_missing:
-        if msg_module is None:
-            msg_module = prop_name.removeprefix("g_").removesuffix("_prop")
         message = f"{{{msg_module}}} {{missing}}"
         lines.append(
             rf"\msg_if_exist:nnF {message}"

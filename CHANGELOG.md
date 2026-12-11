@@ -10,13 +10,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - Let `write_values_tex` share one LaTeX value list across files and optionally
-  report undefined keys as LaTeX errors.
+  report undefined keys or conflicting duplicate values as LaTeX errors.
 
 ### Changed
 
 - Escape spaces and LaTeX special characters in `write_values_tex` by default.
   Use `raw=True` for values containing intentional LaTeX markup. Keys must
-  contain only ASCII letters, digits, and `._:/+-`.
+  contain only ASCII letters, digits, underscores, and `.:/+-`.
 
 ### Fixed
 

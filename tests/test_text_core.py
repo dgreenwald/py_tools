@@ -859,6 +859,62 @@ class TestWriteValuesTexCompile:
         assert "Direct: [0]" in pdf
         assert "Expanded: [0]" in pdf
 
+    def test_prefixed_underscore_key(self, tmp_path):
+        write_values_tex(
+            {"x_comp.gini_diff": "+2.1"},
+            path=tmp_path / "values.tex",
+            prefix="phi1const",
+            add_prefix_to_command=False,
+            check_missing=True,
+        )
+        result = self.compile_document(
+            tmp_path, r"\input{values.tex}[\val{phi1const_x_comp.gini_diff}]"
+        )
+        assert result.returncode == 0, result.stdout
+        assert "[+2.1]" in self.pdf_text(tmp_path)
+
+    def test_duplicate_check_accepts_identical_values(self, tmp_path):
+        options = dict(
+            shared=True,
+            check_duplicates=True,
+            prefix="phi1const",
+            add_prefix_to_command=False,
+        )
+        write_values_tex({"top10.diff": "5% increase"}, tmp_path / "a.tex", **options)
+        write_values_tex({"top10.diff": "5% increase"}, tmp_path / "b.tex", **options)
+        result = self.compile_document(
+            tmp_path,
+            r"{\input{a.tex}}\input{a.tex}\input{b.tex}[\val{phi1const_top10.diff}]",
+        )
+        assert result.returncode == 0, result.stdout
+        assert "[5% increase]" in self.pdf_text(tmp_path)
+
+    @pytest.mark.parametrize("halt_on_error", [True, False])
+    def test_duplicate_check_reports_conflicts(self, tmp_path, halt_on_error):
+        options = dict(
+            shared=True,
+            check_missing=True,
+            check_duplicates=True,
+            prefix="phi1const",
+            add_prefix_to_command=False,
+            prop_name="g_wealth_values_prop",
+        )
+        write_values_tex({"top10.diff": "+2.1"}, tmp_path / "a.tex", **options)
+        write_values_tex({"top10.diff": "+3.4"}, tmp_path / "b.tex", **options)
+        result = self.compile_document(
+            tmp_path,
+            r"\input{a.tex}\input{b.tex}[\val{phi1const_top10.diff}]",
+            halt_on_error=halt_on_error,
+        )
+        assert result.returncode != 0
+        log = (tmp_path / "main.log").read_text(encoding="utf-8", errors="replace")
+        assert "Package wealth_values Error: Value 'phi1const_top10.diff'" in log
+        assert "already set to '+2.1'; new value '+3.4'." in " ".join(
+            log.replace("(wealth_values)", "").split()
+        )
+        if not halt_on_error:
+            assert "[+2.1]" in self.pdf_text(tmp_path)
+
 
 # --- multi_regression_table ---
 
